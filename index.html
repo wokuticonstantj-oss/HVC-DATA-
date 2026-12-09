@@ -82,7 +82,7 @@
 <body>
 <div id="root"></div>
 <script type="text/babel">
-const { useState, useEffect, useCallback, useMemo } = React;
+const { useState, useEffect, useCallback, useMemo, useRef } = React;
 
 // =========================================================================
 // CONFIGURE THIS: your deployed Apps Script Web App URL (ends in /exec)
@@ -214,6 +214,18 @@ async function callApi(payload) {
   return data;
 }
 
+// If the backend address is ever edited wrongly (it once was), say so loudly.
+const GAS_URL_OK = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(GAS_URL);
+
+// Works out WHY a request failed, so "offline" is never a mystery.
+async function diagnoseConnection() {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "This device has no internet connection.";
+  const probe = (url) => fetch(url, { mode: "no-cors", cache: "no-store" }).then(() => true).catch(() => false);
+  if (!(await probe("https://www.gstatic.com/generate_204"))) return "This device cannot reach the internet. Check data, Wi-Fi, VPN or Private DNS.";
+  if (!(await probe(GAS_URL))) return "Your internet works, but the HVC server cannot be reached. It will keep retrying.";
+  return "Your internet works and the HVC server answers, but not with usable data. It may be busy or being updated. It will keep retrying.";
+}
+
 async function fetchAll(session, ownerPassword) {
   return callApi({ action: "getAll", sessionToken: session ? session.token : "", ownerPassword: ownerPassword || "" });
 }
@@ -239,6 +251,8 @@ function App() {
   const [toast, showToast] = useToast();
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
+  const [offlineWhy, setOfflineWhy] = useState("");
+  const failRef = useRef(0);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
 
   const cacheKey = "hvc_cache_" + (session ? session.memberId : "owner");
@@ -258,6 +272,8 @@ function App() {
         setData(d);
         setLoading(false);
         setOffline(false);
+        setOfflineWhy("");
+        failRef.current = 0;
         const syncedAt = Date.now();
         setLastSyncedAt(syncedAt);
         try { localStorage.setItem(cacheKey, JSON.stringify({ data: d, syncedAt })); } catch (e) { /* storage full — non-fatal, just skip caching */ }
@@ -265,6 +281,8 @@ function App() {
       .catch(e => {
         setLoading(false);
         if (isNetworkFailure(e)) {
+          failRef.current += 1;
+          diagnoseConnection().then(setOfflineWhy);
           let cached = null;
           try { cached = JSON.parse(localStorage.getItem(cacheKey) || "null"); } catch (err) { /* ignore corrupt cache */ }
           if (cached) {
@@ -282,7 +300,18 @@ function App() {
       });
   }, [session, ownerPassword, showToast, cacheKey]);
 
-  useEffect(() => { refresh(); const t = setInterval(refresh, 30000); return () => clearInterval(t); }, [refresh]);
+  useEffect(() => {
+    let timer;
+    const schedule = () => {
+      const base = failRef.current === 0 ? 120000 : Math.min(300000, 15000 * Math.pow(2, failRef.current - 1));
+      timer = setTimeout(() => { if (!document.hidden) refresh(); schedule(); }, base * (0.8 + Math.random() * 0.4));
+    };
+    const wake = () => { if (!document.hidden) refresh(); };
+    refresh(); schedule();
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
+    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", wake); window.removeEventListener("online", wake); };
+  }, [refresh]);
   useEffect(() => { sessionStorage.setItem("hvc_owner_pw", ownerPassword); }, [ownerPassword]);
   useEffect(() => { localStorage.setItem("hvc_session", session ? JSON.stringify(session) : ""); }, [session]);
 
@@ -360,10 +389,12 @@ function App() {
           </div>
         </div>
 
+        {!GAS_URL_OK && <div className="offline-banner" style={{background:"#f6d5d0"}}>The dashboard's backend address is wrong. Please tell the Tech Admin; nothing can be saved until it is fixed.</div>}
         {offline && (
           <div className="offline-banner">
             📡 Offline — showing data as of {fmtSyncTime(lastSyncedAt)}. New entries can't be saved until you're back online.
-            <button className="btn ghost" style={{marginLeft:10}} onClick={refresh}>Retry</button>
+            {offlineWhy && <div style={{fontSize:12,marginTop:4}}>{offlineWhy}</div>}
+            <button className="btn ghost" style={{marginLeft:10}} onClick={() => { failRef.current = 0; refresh(); }}>Retry</button>
           </div>
         )}
 
